@@ -1,21 +1,21 @@
 import asyncio
 import os
 import signal
-import time
-from contextlib import AbstractAsyncContextManager
-from fastapi import WebSocket, WebSocketDisconnect
+import tempfile
+from pathlib import Path
+
 from adapters.base import LanguageServerAdapter
 
+# Large messages (completion lists, mostly) are read in pieces of up to twice this size.
+PIPE_BUFFER_BYTES = 1 << 20
 
-class LSPExited(Exception):
+
+class ServerExited(Exception):
     pass
 
 
-class LanguageServerProcess(AbstractAsyncContextManager):
-    """Async context manager wrapper around a langauge server process.
-
-    Implements a (very basic) JSON-RPC / Microsoft Language Server protocol
-    through the process's stdin/stdout.
+class LanguageServerProcess:
+    """A language server speaking LSP over stdio, in a private temporary directory.
 
     See: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
     """
@@ -24,116 +24,77 @@ class LanguageServerProcess(AbstractAsyncContextManager):
 
     def __init__(self, adapter: LanguageServerAdapter):
         self._adapter = adapter
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="lsp-", ignore_cleanup_errors=True)
+        self.workdir = Path(self._tmpdir.name).resolve()
 
     async def __aenter__(self):
-        command = await self._adapter.aenter()
-        self._proc = await asyncio.create_subprocess_shell(
-            command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            preexec_fn=os.setsid,
-        )
+        try:
+            command = self._adapter.command(self.workdir)
+            self._proc = await asyncio.create_subprocess_exec(
+                *command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                cwd=self.workdir,
+                # Language servers process untrusted input and don't need the container's
+                # environment, so don't give it to them.
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "LANG": "C.UTF-8",
+                    "HOME": str(self.workdir),
+                    "TMPDIR": str(self.workdir),
+                    **self._adapter.env(self.workdir),
+                },
+                start_new_session=True,
+                limit=PIPE_BUFFER_BYTES,
+            )
+        except BaseException:
+            self._tmpdir.cleanup()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
         try:
-            if self._proc.returncode is None:
-                print("Process hasn't exited yet, killing")
-                try:
-                    os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                returncode = await self._proc.wait()
-                print(f"Process killed with exit code {returncode}")
-            else:
-                print("Process has already exited, not killing")
+            # There is no state worth saving, so skip the shutdown handshake. The group also
+            # contains any helper processes the server started.
+            try:
+                os.killpg(self._proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await self._proc.wait()
         finally:
-            await self._adapter.aexit()
+            self._tmpdir.cleanup()
 
-    async def read_msg(self) -> str:
-        assert self._proc.stdout is not None
-
-        # Read Content-Length: ...\r\n
-        output = await self._proc.stdout.readline()
-        if output == b"":
-            raise LSPExited()
-        output = output.decode("ascii")
-        if not output.startswith("Content-Length: "):
-            raise Exception(
-                f"Error: Expected output to start with `Content-Length: `, but got `{output.encode('ascii')}`"
-            )
-        content_len = int(output[len("Content-Length: ") :])
-
-        # Read \r\n
-        await self._proc.stdout.readexactly(2)
-
-        # Read message
-        output = await self._proc.stdout.readexactly(content_len)
-        return output.decode("utf-8")
-
-    async def send_msg(self, msg: str):
-        assert self._proc.stdin is not None
-
-        # Write Header
-        data = bytes(msg, "utf-8")
-        self._proc.stdin.write(bytes(f"Content-Length: {len(data)}\r\n\r\n", "ascii"))
-
-        # Write data
-        self._proc.stdin.write(data)
-        await self._proc.stdin.drain()
-
-    async def connect_ws(self, websocket: WebSocket):
-        ws_read = asyncio.create_task(websocket.receive_text())
-        proc_read = asyncio.create_task(self.read_msg())
-
-        last_log_time = time.time()
-        n_messages_from_ws = 0
-        n_messages_from_lsp = 0
-
+    async def read(self) -> bytes:
+        """Return the body of the next message from the server."""
         try:
-            while True:
-                done, _pending = await asyncio.wait(
-                    [ws_read, proc_read],
-                    return_when=asyncio.FIRST_COMPLETED,
-                    timeout=5 * 60,
-                )
+            headers = await self._proc.stdout.readuntil(b"\r\n\r\n")
+            for header in headers.split(b"\r\n"):
+                name, _, value = header.partition(b":")
+                if name.lower() == b"content-length":
+                    return await self._proc.stdout.readexactly(int(value))
+        except (asyncio.IncompleteReadError, ConnectionResetError):
+            raise ServerExited() from None
+        raise ValueError(f"Expected a Content-Length header, but got {headers!r}")
 
-                if len(done) == 0:
-                    print("No activity after 5 minutes, closing connection")
-                    await websocket.close(reason="Inactive for 5 minutes, please refresh")
-                    break
+    def write(self, body: bytes) -> None:
+        """Queue a message for the server. Follow up with `drain` to apply backpressure."""
+        self._proc.stdin.write(b"Content-Length: %d\r\n\r\n%b" % (len(body), body))
 
-                if ws_read in done:
-                    data = ws_read.result()
-                    data = await self._adapter.ws_to_lsp(data)
+    async def drain(self) -> None:
+        try:
+            await self._proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            raise ServerExited() from None
 
-                    await self.send_msg(data)
-                    n_messages_from_ws += 1
-                    ws_read = asyncio.create_task(websocket.receive_text())
-
-                if proc_read in done:
-                    output = proc_read.result()
-                    output = await self._adapter.lsp_to_ws(output)
-
-                    await websocket.send_text(output)
-                    n_messages_from_lsp += 1
-                    proc_read = asyncio.create_task(self.read_msg())
-
-                if last_log_time + 60 < time.time():
-                    print(
-                        f"In the last minute, {n_messages_from_lsp} messages were sent from the LSP and {n_messages_from_ws} messages were received from the websocket."
-                    )
-                    n_messages_from_lsp = 0
-                    n_messages_from_ws = 0
-                    last_log_time = time.time()
-        except WebSocketDisconnect:
-            pass
-        except LSPExited:
-            pass
-        except KeyboardInterrupt:
-            # preempted -- just disconnect the user
-            print("Server preempted -- closing connection")
-            await websocket.close(reason="Server closed, please refresh")
-        finally:
-            ws_read.cancel()
-            proc_read.cancel()
+    def usage(self) -> str:
+        """CPU time and peak memory so far, for the logs."""
+        try:
+            stat = Path(f"/proc/{self._proc.pid}/stat").read_text().rpartition(")")[2].split()
+            status = Path(f"/proc/{self._proc.pid}/status").read_text()
+        except OSError:
+            return "exited"
+        cpu_seconds = (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
+        peak_kib = next(
+            (int(line.split()[1]) for line in status.splitlines() if line.startswith("VmHWM")), 0
+        )
+        return f"{cpu_seconds:.1f} CPU-s, {peak_kib // 1024} MiB peak"
