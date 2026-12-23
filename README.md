@@ -8,16 +8,43 @@ Modal provides serverless function execution, allowing us to scale up or scale d
 
 One concern is that Modal does not guarantee where your functions will run. If the function ends up running on a server that's far away from the end user, the latency for the language server may be quite high, which is undesireable. In practice though, the latency seems to be very good.
 
-Another concern is Modal could preempt the container while a user is connected. This isn't too bad -- the user can just reload the page, or we can implement an auto-reconnect system on the USACO Guide IDE.
+Another concern is Modal could preempt the container while a user is connected. This isn't too bad -- the user can just reload the page.
 
-## Language Servers
+## How it works
 
-Currently, pyright and clangd-18 are supported. clangd-18 also supports compiler flags.
+Each websocket connection gets its own language server process in its own temporary directory. Each websocket message is one LSP message.
 
-### Future Plans
+| Endpoint | Server | Document |
+| --- | --- | --- |
+| `/clangd?compiler_options=...` | clangd from LLVM | `file:///workspace/main.cpp` |
+| `/pyright` | pyright | `file:///workspace/main.py` |
+| `/jdtls` | Eclipse JDT language server | `file:///workspace/main.java` |
 
-- Add Java language server
-- Add Rust / Kotlin language server?
+- `lsp_server.py`: the Modal app and its image.
+- `web.py`: the websocket endpoints. This part doesn't depend on Modal.
+- `session.py`: relays messages between a websocket and a language server process.
+- `lsp_process.py`: runs a language server.
+- `adapters/`: what is specific to each language server.
+- `prepare_*.py`: run while the image is built, so that sessions have less to do.
+
+### Closing connections
+
+The server closes the connection with code
+
+- 1000 if the client hasn't sent a request or notification for 5 minutes. With `?reconnect=1`, clients promise to reconnect when the user comes back, and this happens after 2.5 minutes.
+- 1011 if the language server crashed.
+
+Modal may also close it at any time because it stopped the container, and does so after 4 hours.
+
+### Keeping it cheap
+
+Modal bills for the CPU time and memory that the language servers use. The language servers are designed for big projects and one user per machine, so most of the work here is to stop them from doing things that don't matter for a single small file:
+
+- clangd parses the file whenever a request needs it, rather than after every keystroke, and publishes diagnostics when the user pauses. It doesn't index the standard library, and returns freed memory. clang-tidy stays on: it costs next to nothing, and finds mistakes such as `unique` without `erase`.
+- pyright gets a source file for each Python module that is implemented in C. Otherwise it searches for one whenever it shows a function such as `print`.
+- jdtls runs with a small heap and without the optimizing compiler, and starts from a class archive and a search index of the JDK that are built once. It doesn't report progress, which was 95% of its messages.
+
+The logs have the CPU time and peak memory of each session. When upgrading a language server, compare them before and after.
 
 ## Setup
 
@@ -33,6 +60,30 @@ This pins the Modal client. Modal records the client version on each deploy and 
 ```bash
 modal serve lsp_server.py
 ```
+
+### Running locally
+
+`web.py` runs without Modal. The environment variables say where the language servers are, and the defaults are their locations in the Modal image:
+
+```bash
+pip install -r requirements-dev.txt
+export CLANGD=.../bin/clangd            # needs ../lib/clang relative to it
+export NODE=.../bin/node
+export PYRIGHT=.../node_modules/pyright
+export JAVA=.../bin/java                # JDK 25
+export JDTLS_HOME=.../jdtls
+python prepare_pyright.py               # once; writes to this Python's site-packages
+python prepare_jdtls.py $JAVA $JDTLS_HOME  # once
+uvicorn web:web_app
+```
+
+### Tests
+
+```bash
+pytest
+```
+
+This uses the same environment variables, and skips the tests of language servers that it can't find.
 
 ## Deployment
 
