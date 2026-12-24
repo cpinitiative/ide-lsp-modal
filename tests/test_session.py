@@ -102,3 +102,18 @@ def test_closes_idle_sessions(url, query, idle_seconds):
             assert idle_seconds - 0.1 < time.monotonic() - start < idle_seconds + 0.4
 
     asyncio.run(main())
+
+
+def test_logs_why_the_client_needs_us(url, capsys):
+    async def main():
+        async with websockets.connect(f"{url}?reason=low-memory%0Aand%20a%20lot%20more") as websocket:
+            await echo(websocket, 1)
+
+    asyncio.run(main())
+    for _ in range(100):
+        output = capsys.readouterr().out
+        if output:
+            break
+        time.sleep(0.05)
+    assert output.startswith(r"clangd 'low-memory\nand a lot' session ended (client disconnected): ")
+    assert output.count("\n") == 1

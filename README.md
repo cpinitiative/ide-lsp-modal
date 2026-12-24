@@ -44,6 +44,8 @@ Modal bills for the CPU time and memory that the language servers use. The langu
 - pyright gets a source file for each Python module that is implemented in C. Otherwise it searches for one whenever it shows a function such as `print`.
 - jdtls runs with a small heap and without the optimizing compiler, and starts from a class archive and a search index of the JDK that are built once. It doesn't report progress, which was 95% of its messages.
 
+The IDE runs the language servers in the user's browser when it can. With `?reason=...` it says why it needs this server instead, and the line that is logged for each session starts with that: `clangd 'low-memory' session ended ...`. The reasons are in the IDE's `src/lib/lsp/backends.ts`.
+
 The logs have the CPU time and peak memory of each session. When upgrading a language server, compare them before and after.
 
 ## Setup
@@ -88,7 +90,9 @@ This uses the same environment variables, and skips the tests of language server
 ## Deployment
 
 ```bash
-MODAL_IMAGE_BUILDER_VERSION=2025.06 modal deploy lsp_server.py
+MODAL_IMAGE_BUILDER_VERSION=2025.06 modal deploy --env claude lsp_server.py
 ```
 
-The `thecodingwizard` workspace still defaults to Modal's 2023.12 image builder, whose Debian 11 base can no longer install apt packages. Setting `MODAL_IMAGE_BUILDER_VERSION=2025.06` builds this app on Debian 12 instead. It can be dropped once the workspace's image builder is updated in the Modal dashboard.
+The IDE uses the deployment in the `claude` environment of the `cpinitiative` workspace. Its URL is in the IDE's `.env`.
+
+The workspace may still default to Modal's 2023.12 image builder, whose Debian 11 base can no longer install apt packages. Setting `MODAL_IMAGE_BUILDER_VERSION=2025.06` builds this app on Debian 12 instead. It can be dropped once the workspace's image builder is updated in the Modal dashboard.
